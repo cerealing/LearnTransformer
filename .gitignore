@@ -9,6 +9,9 @@ data/train.bin
 data/val.bin
 data/tokenizer/
 
+# 手写对话数据（用户自行填写，可能包含小说原文）
+data/sft_custom.jsonl
+
 # 训练产物（单个检查点 3GB 以上）
 ckpt/*
 !ckpt/.keep
