@@ -1,0 +1,8 @@
+# PyTorch 请单独安装（需要带 CUDA 的版本）。RTX 50 系列（Blackwell）需要 CUDA 12.8 及以上的构建：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+transformers>=4.46
+tokenizers>=0.20
+safetensors>=0.4
+numpy
+# 8-bit AdamW：当可用显存放不下 fp32 AdamW 时自动启用；装不上也能运行（会退回 fp32 AdamW 并给出警告）
+bitsandbytes>=0.46

@@ -1,0 +1,17 @@
+# 小说原文及由它生成的数据：受版权保护，不上传。放入自己的 epub 后运行 `python meteor.py prepare` 重新生成。
+novel/*
+!novel/.gitkeep
+data/pretrain.jsonl
+data/sft_auto.jsonl
+data/sft_train.jsonl
+data/sft_val.jsonl
+data/train.bin
+data/val.bin
+data/tokenizer/
+
+# 训练产物（单个检查点 3GB 以上）
+ckpt/*
+!ckpt/.keep
+
+__pycache__/
+*.pyc

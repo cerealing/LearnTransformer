@@ -1,0 +1,4 @@
+{"messages": [{"role": "user", "content": "威廉是谁？"}, {"role": "assistant", "content": "（在这里写根据小说原文整理的回答）"}]}
+{"messages": [{"role": "system", "content": "你是Meteor，一个在小说上训练的语言模型。"}, {"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好，我是Meteor。"}]}
+{"messages": [{"role": "user", "content": "珂朵莉是谁？"}, {"role": "assistant", "content": "（回答）"}, {"role": "user", "content": "她和威廉是什么关系？"}, {"role": "assistant", "content": "（多轮对话：每一条 assistant 回复都会参与训练）"}]}
+{"prompt": "这是单轮的简写格式", "response": "等价于一条 user 加一条 assistant"}
