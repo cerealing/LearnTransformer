@@ -12,7 +12,8 @@ then chat with it using the standard system / user / assistant message format.
 
 Layout (all relative to this file): novel/ data/ ckpt/
 
-The saved checkpoints are plain Hugging Face folders (LlamaForCausalLM + fast tokenizer
+The Transformer itself is hand-written in model.py (RMSNorm, RoPE, GQA attention, SwiGLU, KV cache).
+The saved checkpoints are plain Hugging Face folders (Llama config + safetensors + fast tokenizer
 with a ChatML chat_template), so AutoModelForCausalLM.from_pretrained and
 tokenizer.apply_chat_template work on them directly.
 """
@@ -33,6 +34,8 @@ from urllib.parse import unquote
 
 import numpy as np
 import torch
+
+from model import ATTN_IMPLS, LlamaConfig, LlamaForCausalLM
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -96,26 +99,16 @@ def load_tokenizer(path):
     return AutoTokenizer.from_pretrained(str(path))
 
 
-def load_model(path, device, dtype=torch.float32):
-    from transformers import AutoModelForCausalLM
-    try:
-        model = AutoModelForCausalLM.from_pretrained(str(path), dtype=dtype)
-    except TypeError:
-        model = AutoModelForCausalLM.from_pretrained(str(path), torch_dtype=dtype)
-    return model.to(device)
+def load_model(path, device, dtype=torch.float32, attn="sdpa"):
+    return LlamaForCausalLM.from_pretrained(path, device, dtype).set_attention(attn)
 
 
 def enable_ckpt(model):
-    """Activation (gradient) checkpointing; the method was renamed in newer transformers."""
-    kw = {"use_reentrant": False}
-    if hasattr(model, "activation_checkpointing_enable"):
-        model.activation_checkpointing_enable(activation_checkpointing_kwargs=kw)
-    else:
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=kw)
+    """Activation (gradient) checkpointing: recompute each layer in backward instead of storing its activations."""
+    model.gradient_checkpointing_enable()
 
 
 def build_config(preset, tok, max_pos):
-    from transformers import LlamaConfig
     p = PRESETS[preset]
     vocab = int(math.ceil(len(tok) / 64) * 64)
     return LlamaConfig(
@@ -135,7 +128,6 @@ def build_config(preset, tok, max_pos):
 
 
 def count_params(cfg):
-    from transformers import LlamaForCausalLM
     with torch.device("meta"):
         m = LlamaForCausalLM(cfg)
     return sum(p.numel() for p in m.parameters())
@@ -494,7 +486,7 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
             x, y = x.to(device), y.to(device)
             mask = mask.to(device) if mask is not None else None
             with amp_ctx(device):
-                loss = model(input_ids=x, attention_mask=mask, labels=y).loss / accum
+                loss = model(x, attention_mask=mask, labels=y)[1] / accum
             scaler.scale(loss).backward()
             loss_sum += loss.item()
             tok_count += x.numel()
@@ -652,13 +644,12 @@ def cmd_pretrain(a):
     lr = a.lr or p["lr"]
 
     if a.resume and (out / "last" / "config.json").exists():
-        model = load_model(out / "last", device)
+        model = load_model(out / "last", device, attn=a.attn)
     else:
-        from transformers import LlamaForCausalLM
         torch.manual_seed(a.seed)
         # max_position_embeddings = the context actually trained, so sft/chat/generate never go beyond it
         cfg = build_config(a.preset, tok, block)
-        model = LlamaForCausalLM(cfg).to(device)
+        model = LlamaForCausalLM(cfg).to(device).set_attention(a.attn)
     if block > model.config.max_position_embeddings:
         sys.exit(f"--block-size {block} exceeds the checkpoint's context {model.config.max_position_embeddings}")
     optim = resolve_optim(a.optim, model.config, batch, block, device)
@@ -669,7 +660,6 @@ def cmd_pretrain(a):
         total = torch.cuda.get_device_properties(device).total_memory / 2**30
         if gb > total * 0.95:
             print(f"WARNING: estimate exceeds this GPU ({total:.1f} GB); use --optim adamw8bit, lower --block-size, or pick a smaller --preset")
-    model.config.use_cache = False
     if a.grad_ckpt:
         enable_ckpt(model)
 
@@ -689,7 +679,7 @@ def cmd_pretrain(a):
         for s in range(0, len(starts), batch):
             x = torch.from_numpy(np.stack([val[i:i + block] for i in starts[s:s + batch]]).astype(np.int64)).to(device)
             with amp_ctx(device):
-                loss = model(input_ids=x, labels=x).loss
+                loss = model(x, labels=x)[1]
             tot += loss.item() * x.numel()
             cnt += x.numel()
         return tot / cnt
@@ -709,8 +699,8 @@ def cmd_sft(a):
     init = Path(a.init) if a.init else work / "ckpt" / "pretrain" / "best"
     out = work / "ckpt" / "sft"
     tok = load_tokenizer(init)
-    model = load_model(out / "last" if (a.resume and (out / "last" / "config.json").exists()) else init, device)
-    model.config.use_cache = False
+    model = load_model(out / "last" if (a.resume and (out / "last" / "config.json").exists()) else init, device,
+                       attn=a.attn)
     if a.grad_ckpt:
         enable_ckpt(model)
     max_len = min(a.max_len, model.config.max_position_embeddings)
@@ -753,7 +743,7 @@ def cmd_sft(a):
             x, y, att = collate(val[s:s + a.batch_size])
             x, y, att = x.to(device), y.to(device), att.to(device)
             with amp_ctx(device):
-                loss = model(input_ids=x, attention_mask=att, labels=y).loss
+                loss = model(x, attention_mask=att, labels=y)[1]
             n = int((y[:, 1:] != -100).sum())
             tot += loss.item() * n
             cnt += n
@@ -787,36 +777,51 @@ def load_for_inference(a, prefer):
     path = resolve_model(a, prefer)
     tok = load_tokenizer(path)
     # same 16-bit type as training: a bf16-trained model can overflow in fp16
-    model = load_model(path, device, amp_dtype(device) or torch.float32).eval()
+    model = load_model(path, device, amp_dtype(device) or torch.float32, a.attn).eval()
     print(f"loaded {path} (context {model.config.max_position_embeddings} tokens)", file=sys.stderr)
     return tok, model, device
 
 
-def sample_kwargs(a, tok, max_new):
-    kw = dict(max_new_tokens=max_new, repetition_penalty=a.repeat_penalty, pad_token_id=tok.pad_token_id)
-    if a.temperature > 0:
-        kw.update(do_sample=True, temperature=a.temperature, top_k=a.top_k, top_p=a.top_p)
-    else:
-        kw.update(do_sample=False)
-    return kw
+def sample_kwargs(a, max_new):
+    """temperature 0 = greedy; otherwise sample after repetition penalty -> temperature -> top-k -> top-p."""
+    return dict(max_new_tokens=max_new, repetition_penalty=a.repeat_penalty, temperature=a.temperature,
+                top_k=a.top_k, top_p=a.top_p)
+
+
+class Streamer:
+    """
+    Prints text while tokens are generated. A byte-level BPE token can end in the middle of a multi-byte character
+    (decoded as U+FFFD), so the whole reply is decoded again after every token and only the finished part is printed.
+    """
+
+    def __init__(self, tok):
+        self.tok, self.ids, self.shown = tok, [], 0
+
+    def __call__(self, token_id):
+        self.ids.append(token_id)
+        text = self.tok.decode(self.ids, skip_special_tokens=True)
+        if not text.endswith("\ufffd"):
+            print(text[self.shown:], end="", flush=True)
+            self.shown = len(text)
+
+    def finish(self):
+        print(self.tok.decode(self.ids, skip_special_tokens=True)[self.shown:], end="", flush=True)
 
 
 def cmd_generate(a):
-    from transformers import TextStreamer
     tok, model, device = load_for_inference(a, "pretrain")
     max_pos = model.config.max_position_embeddings
     max_new = min(a.max_new, max_pos // 2)
     ids = tok(a.prompt, return_tensors="pt", add_special_tokens=False)["input_ids"][:, -(max_pos - max_new):].to(device)
     print(a.prompt, end="", flush=True)
     stop = [tok.convert_tokens_to_ids(EOT), tok.convert_tokens_to_ids(IM_END)]
-    streamer = TextStreamer(tok, skip_prompt=True, skip_special_tokens=True)
-    model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), eos_token_id=stop, streamer=streamer,
-                   **sample_kwargs(a, tok, max_new))
+    streamer = Streamer(tok)
+    model.generate(ids, eos_token_id=stop, on_token=streamer, **sample_kwargs(a, max_new))
+    streamer.finish()
     print()
 
 
 def cmd_chat(a):
-    from transformers import TextStreamer
     tok, model, device = load_for_inference(a, "sft")
     system = a.system
     history = []
@@ -847,20 +852,21 @@ def cmd_chat(a):
         while True:
             msgs = ([{"role": "system", "content": system}] if system else []) + history
             text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-            enc = tok(text, return_tensors="pt", add_special_tokens=False)
-            if enc["input_ids"].shape[1] <= budget or len(history) <= 1:
+            ids = tok(text, return_tensors="pt", add_special_tokens=False)["input_ids"]
+            if ids.shape[1] <= budget or len(history) <= 1:
                 break
             history = history[2:]
-        if enc["input_ids"].shape[1] > budget:
-            print(f"(message too long: {enc['input_ids'].shape[1]} tokens, limit {budget}; please shorten it)")
+        if ids.shape[1] > budget:
+            print(f"(message too long: {ids.shape[1]} tokens, limit {budget}; please shorten it)")
             history.pop()
             continue
-        enc = enc.to(device)
         print("assistant> ", end="", flush=True)
-        out = model.generate(**enc, eos_token_id=tok.convert_tokens_to_ids(IM_END),
-                             streamer=TextStreamer(tok, skip_prompt=True, skip_special_tokens=True),
-                             **sample_kwargs(a, tok, max_new))
-        reply = tok.decode(out[0][enc["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        streamer = Streamer(tok)
+        new = model.generate(ids.to(device), eos_token_id=tok.convert_tokens_to_ids(IM_END), on_token=streamer,
+                             **sample_kwargs(a, max_new))
+        streamer.finish()
+        print()
+        reply = tok.decode(new, skip_special_tokens=True).strip()
         history.append({"role": "assistant", "content": reply})
 
 
@@ -869,6 +875,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--work", default=str(HERE), help="project root; data/ and ckpt/ live under it")
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--attn", choices=ATTN_IMPLS, default="sdpa",
+                    help="attention implementation (same math): sdpa = fused PyTorch kernel, "
+                         "manual = the step-by-step version in model.py (slower, more memory)")
     ap.add_argument("--seed", type=int, default=1234)
     sub = ap.add_subparsers(dest="cmd", required=True)
 

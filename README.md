@@ -2,10 +2,12 @@
 
 一份用来学习 Transformer 训练全流程的代码：在一本 epub 小说上，从零训练约 **0.82B 参数**（818M，32 层）的
 Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant` 消息格式（ChatML）。
-全部逻辑在一个文件 `meteor.py`（约 900 行）里：数据准备、分词器、预训练、对话微调、续写、交互式聊天。
+代码分成两个文件：
+`model.py`（约 550 行，含注释和自检）是**手写的 Transformer**，只依赖 PyTorch；
+`meteor.py`（约 950 行）是流程：数据准备、分词器、预训练、对话微调、续写、交互式聊天。
 
-保存的检查点是标准 Hugging Face 目录，`AutoModelForCausalLM.from_pretrained` 和
-`tokenizer.apply_chat_template` 可以直接使用。
+保存的检查点是标准 Hugging Face 目录（手写模型的权重名和 `config.json` 与 `transformers` 的 Llama 完全对应），
+`AutoModelForCausalLM.from_pretrained` 和 `tokenizer.apply_chat_template` 可以直接使用。
 
 ## 学习顺序
 
@@ -28,6 +30,11 @@ Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant`
 |---|---|---|
 | 分词（BPE） | `train_tokenizer` | 文字变成整数编号 |
 | 下一个 token 预测 | `cmd_pretrain` 里的 `labels=x` | 输入和标签是同一串，库内部会错开一位算损失 |
+| 自注意力、因果掩码 | `model.py` 的 `Attention`、`causal_mask` | 每个 token 只看自己和前面的 token，按相关程度汇总它们的 V |
+| 位置编码（RoPE） | `rope_cos_sin`、`apply_rope` | 按位置旋转 Q、K，使注意力只依赖相对距离 |
+| 分组查询注意力（GQA） | `Attention` 里的 `repeat_interleave` | 多个 Q 头共用一组 K/V，缩小 KV 缓存 |
+| RMSNorm、残差、SwiGLU | `RMSNorm`、`DecoderLayer`、`MLP` | 稳定训练的归一化、直通的残差流、带门控的前馈网络 |
+| KV 缓存 | `KVCache`、`generate` | 生成时每个新 token 只算自己，旧的 K/V 直接复用 |
 | 对话模板 | `CHAT_TEMPLATE`、`render_segments` | 用特殊 token 标出谁在说话 |
 | 损失掩码 | `encode_chat` 里的 `-100` | 只对 assistant 的回复算损失 |
 | 混合精度 | `amp_dtype`、`amp_ctx`、`GradScaler` | 计算用 bf16/fp16，权重用 fp32 |
@@ -43,7 +50,14 @@ Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant`
    - `train_tokenizer`：训练 BPE 分词器
    - `cmd_prepare`：分词后存成 `train.bin`、`val.bin`，并生成 SFT 数据
    - `build_auto_sft`、`read_dialogues`：对话数据怎么生成、怎么校验
-4. **模型**：`build_config`、`count_params`。模型本身不是自己写的，直接用 Hugging Face 的 `LlamaForCausalLM`，这里只配置参数。
+4. **模型（`model.py`）**：先在 `meteor.py` 里看 `build_config`、`count_params`，再打开 `model.py`，从下往上、按数据流读：
+   - `LlamaForCausalLM.forward`：token id → 词嵌入 → 若干层 → logits；损失为什么把 logits 和 labels 错开一位。
+   - `DecoderLayer`：Pre-Norm 残差块，`x = x + 子层(RMSNorm(x))`，先注意力、再前馈。
+   - `Attention.forward`：按编号 1–6 的注释读：线性投影拆头 → RoPE → KV 缓存 → GQA 复制 → `softmax(QKᵀ/√d)·V` → 合并头。
+     `--attn manual` 走的就是这里逐步写出的版本，`--attn sdpa`（默认）用 PyTorch 融合内核，数学上完全相同。
+   - `RMSNorm`、`MLP`（SwiGLU）、`rope_cos_sin` / `apply_rope`、`causal_mask`：各自只有几行。
+   - `KVCache`、`generate`、`process_logits`：推理时的缓存、自回归循环和采样（重复惩罚 → 温度 → top-k → top-p）。
+   - `python model.py`：自检，在小模型上与 `transformers.LlamaForCausalLM` 逐项对比（前向、损失、梯度、KV 缓存、采样、生成）。
 5. **训练核心：`run_training`**。这是最值得精读的函数，依次看：
    - 优化器和参数分组（哪些参数不做权重衰减）
    - 学习率调度 `lr_at`（预热加余弦衰减）
@@ -61,17 +75,24 @@ Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant`
 4. 用 `generate` 把 `--temperature` 分别设成 0、0.7、1.5，对比输出。
 5. 把 `--vocab-size` 改成 2000 和 16000 重新 `prepare`，对比 token/字比例。
 6. 在 `data/sft_custom.jsonl` 里写 20 条剧情问答，训练前后分别提问。
+7. 在 `Attention.forward` 里把 `apply_rope` 那一行注释掉，重新训练 `tiny`，看 loss 和续写有什么变化。
+8. 在 `Attention.forward` 的 `manual` 分支里去掉 `masked_fill`（让每个 token 能看到未来），并用 `--attn manual` 训练 `tiny`：
+   loss 会骤降到接近 0，但生成时完全不能用：这就是因果掩码的作用。
+9. 在 `generate` 里打印 `cache.seq_len()`，对比有无 KV 缓存时 `chat` 的速度；用 `--attn manual` 和 `--attn sdpa`
+   各跑一次 `generate --temperature 0`，输出应当完全一致。
+10. 在 `model.py` 里打印某一层的 `probs[0, 0]`（`manual` 分支），看第一个头每个 token 在“看”哪些位置。
 
 ### 第 4 步：推荐的外部资料
 
 - Karpathy 的 **nanoGPT**（`train.py` 和 `model.py`）：和这份代码的训练循环几乎一一对应，最适合对照看。
 - Karpathy 的视频 **"Let's build GPT"** 和 **"Let's build the GPT Tokenizer"**：分别讲模型和 BPE。
-- Hugging Face 的 `modeling_llama.py`：想看模型内部（RoPE、RMSNorm、SwiGLU）时再读。
+- Hugging Face 的 `modeling_llama.py`：`model.py` 里的类名和权重名与它一一对应，读完 `model.py` 后可以对照着看工业版多了哪些东西（多种注意力后端、RoPE 缩放、张量并行等）。
 - 论文：*Attention Is All You Need*（Transformer），*LLaMA*（模型结构）。
 
 ### 读代码的小提示
 
 - 先别管 `estimate_train_gb`、`resolve_optim`、`enable_ckpt` 这些显存相关的函数，它们是工程优化，不影响理解训练原理，最后再看。
+- 读 `model.py` 时可以先用 `tiny` 档位，在 Python 里手动调一次 `LlamaForCausalLM(cfg)(ids)`，并在 `forward` 里打印每一步张量的 `.shape`。
 - 遇到不懂的函数，直接在 Python 里 `print` 中间结果最快，比如 `print(tok.apply_chat_template(msgs, tokenize=False))`。
 
 ## 目录结构
@@ -80,7 +101,8 @@ Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant`
 LearnTransformer/
 ├── README.md
 ├── requirements.txt
-├── meteor.py                     # 唯一的程序文件：info / prepare / pretrain / sft / generate / chat
+├── model.py                      # 手写的 Llama 架构 Transformer（RMSNorm、RoPE、GQA、SwiGLU、KV 缓存、采样）；python model.py 自检
+├── meteor.py                     # 流程：info / prepare / pretrain / sft / generate / chat
 ├── novel/                        # 放你自己的 .epub（不在仓库里）
 ├── data/                         # 训练数据，全部是 UTF-8 JSONL（每行一个 JSON 对象）
 │   ├── pretrain.jsonl            # 预训练语料：{"title": ..., "text": ...}，每章一行      [prepare 生成]
@@ -108,6 +130,10 @@ python meteor.py pretrain      # 默认 b082（约 0.82B），上下文 1024
 python meteor.py sft           # 对话微调（只对 assistant 回复计算 loss）
 python meteor.py generate --prompt "黑猫正在奔跑著。"   # 续写（用预训练模型）
 python meteor.py chat          # 交互式多轮对话（用 SFT 模型）
+python model.py                # 可选：手写模型与 transformers 的逐项对比自检
+
+# 注意力实现（全局参数，放在子命令之前）：默认 sdpa；manual 是 model.py 里逐步写出的版本，结果相同但更慢、更占显存
+python meteor.py --attn manual generate --prompt "黑猫" --temperature 0
 ```
 
 聊天中可用：`/reset` 清空历史，`/system <文本>` 设置系统提示，`/exit` 退出。
