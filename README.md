@@ -7,8 +7,6 @@ Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant`
 保存的检查点是标准 Hugging Face 目录，`AutoModelForCausalLM.from_pretrained` 和
 `tokenizer.apply_chat_template` 可以直接使用。
 
-> 小说受版权保护，仓库里**不包含**小说和由它生成的数据。请把自己的 `.epub` 放进 `novel/`，再运行 `prepare`。
-
 ## 学习顺序
 
 建议先跑起来，再按数据流从头读到尾。
