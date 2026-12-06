@@ -1,6 +1,6 @@
 # LearnTransformer
 
-一份用来学习 Transformer 训练全流程的代码：在一本 epub 小说上，从零训练约 **0.82B 参数**（818M，32 层）的
+一份用来学习 Transformer 训练全流程的代码：在 EPUB 小说语料上，从零训练默认约 **0.82B 参数**（818M，32 层）的
 Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant` 消息格式（ChatML）。
 代码分成两个文件：
 `model.py`（约 550 行，含注释和自检）是**手写的 Transformer**，只依赖 PyTorch；
@@ -8,6 +8,12 @@ Llama 架构语言模型，对话使用标准的 `system` / `user` / `assistant`
 
 保存的检查点是标准 Hugging Face 目录（手写模型的权重名和 `config.json` 与 `transformers` 的 Llama 完全对应），
 `AutoModelForCausalLM.from_pretrained` 和 `tokenizer.apply_chat_template` 可以直接使用。
+
+## 计算图与训练检查点
+
+- [Transformer 前向传播与反向传播计算图](docs/transformer-diagrams/)
+- [算术模型检查点 · step-00187200](https://github.com/cerealing/LearnTransformer/releases/tag/b143-step-187200)（固定算术评估 200/200，第 187,200 步）
+- [算术训练和评估代码](tools/arithmetic/)
 
 ## 学习顺序
 
@@ -103,7 +109,7 @@ LearnTransformer/
 ├── requirements.txt
 ├── model.py                      # 手写的 Llama 架构 Transformer（RMSNorm、RoPE、GQA、SwiGLU、KV 缓存、采样）；python model.py 自检
 ├── meteor.py                     # 流程：info / prepare / pretrain / sft / generate / chat
-├── novel/                        # 放你自己的 .epub（不在仓库里）
+├── novel/                        # 放要纳入训练的 .epub 小说
 ├── data/                         # 训练数据，全部是 UTF-8 JSONL（每行一个 JSON 对象）
 │   ├── pretrain.jsonl            # 预训练语料：{"title": ..., "text": ...}，每章一行      [prepare 生成]
 │   ├── sft_auto.jsonl            # 自动生成的对话：{"messages": [...]}                     [prepare 生成]
@@ -123,8 +129,8 @@ LearnTransformer/
 pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 
-# 先把自己的 epub 放进 novel/
-python meteor.py prepare       # 解析 epub、训练分词器、生成数据
+# 把要纳入训练的 .epub 都放进 novel/
+python meteor.py prepare       # 合并目录里的 EPUB，训练分词器，生成数据
 python meteor.py info          # 各档位参数量与显存估算
 python meteor.py pretrain      # 默认 b082（约 0.82B），上下文 1024
 python meteor.py sft           # 对话微调（只对 assistant 回复计算 loss）
@@ -147,7 +153,7 @@ python meteor.py --attn manual generate --prompt "黑猫" --temperature 0
 
 `--optim auto`（默认）在启动时读取**当前实际可用的显存**（已扣掉桌面和其他程序占用）：
 放得下就用 fp32 AdamW，放不下才改用 8-bit AdamW。也可以手动指定 `--optim adamw` / `--optim adamw8bit`。
-训练是混合精度：Ampere 及以上显卡自动用 bf16 计算，更早的显卡用 fp16，权重和优化器状态保持 fp32。
+混合精度训练会在 Ampere 及以上显卡上使用 bf16 计算，在更早的显卡上使用 fp16。权重和梯度保留 fp32，8-bit AdamW 会量化较大张量的优化器状态。
 
 训练日志会显示 `peak`（实际分配）和 `reserved`（PyTorch 占用）。如果出现
 “spilling into system RAM” 的警告并且 tok/s 明显下降，说明 Windows 驱动在用系统内存兜底，
@@ -168,6 +174,22 @@ python meteor.py --attn manual generate --prompt "黑猫" --temperature 0
 | base | 189M | 6GB 显卡 |
 | max16 | 717M | 16GB，宽裕 |
 | b082 | 818M | 16GB，默认 |
+| b145 | 1447M | 57 层，使用 8-bit AdamW |
+| b147 | 1472M | 16GB 大模型档，使用 8-bit AdamW |
+
+`b147` 的实测配置是 1024 token 上下文、单批量 1、梯度累积 1，并开启梯度检查点：
+
+```powershell
+python meteor.py pretrain --preset b147 --optim adamw8bit --block-size 1024 --batch-size 1 --accum 1
+```
+
+显存紧张时，可把 `--no-amp-weight-cache` 放在 `pretrain` 或 `sft` 前，关闭混合精度权重转换缓存。
+
+## 添加预训练小说
+
+把 `.epub` 放到 `novel/` 下。`python meteor.py prepare` 会读取目录这一层的全部 EPUB，再用合并后的小说训练分词器并生成预训练数据。也可以运行 `python meteor.py prepare --epub "D:/Books"` 指定目录，或传入一个 EPUB 文件只处理该文件。传入 `prepare --recursive` 可以同时读到子目录里的 EPUB。
+
+加入新小说并重新运行 `prepare` 后，应从头训练模型，因为新分词器可能会改动 token ID。继续旧检查点时要使用与它匹配的分词器和训练数据。
 
 ## 添加对话训练数据
 

@@ -19,15 +19,20 @@ tokenizer.apply_chat_template work on them directly.
 """
 import argparse
 import contextlib
+import hashlib
 import json
 import math
+import os
 import posixpath
 import random
 import re
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import deque
+from datetime import datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote
@@ -43,6 +48,9 @@ if hasattr(sys.stdin, "reconfigure") and not sys.stdin.isatty():
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = Path(__file__).resolve().parent
+ORIGINAL_NOVEL = HERE / "novel" / "novel.epub"
+ORIGINAL_NOVEL_TOKENS = "train_original_novel.bin"
+ORIGINAL_NOVEL_PROBABILITY = 0.10
 
 EOT = "<|endoftext|>"
 IM_START = "<|im_start|>"
@@ -68,6 +76,9 @@ PRESETS = {
     "base":  dict(hidden=1024, layers=16, heads=16, kv=4, inter=2816, lr=3e-4,   batch=4, accum=2),   # fits a 6 GB card
     "max16": dict(hidden=1536, layers=28, heads=12, kv=4, inter=4096, lr=1.5e-4, batch=4, accum=2),   # ~0.72B
     "b082":  dict(hidden=1536, layers=32, heads=12, kv=4, inter=4096, lr=1.0e-4, batch=1, accum=8),   # ~0.82B, 16 GB
+    "b143":  dict(hidden=1536, layers=56, heads=12, kv=4, inter=4096, lr=1.0e-4, batch=1, accum=1),   # ~1.43B with 16,384 tokens
+    "b145":  dict(hidden=1536, layers=57, heads=12, kv=4, inter=4096, lr=1.0e-4, batch=1, accum=1),   # ~1.45B, 8-bit AdamW
+    "b147":  dict(hidden=1536, layers=58, heads=12, kv=4, inter=4096, lr=1.0e-4, batch=1, accum=1),   # ~1.47B, 8-bit AdamW
 }
 
 OPTIMS = ("auto", "adamw", "adamw8bit")
@@ -89,9 +100,9 @@ def amp_dtype(device):
     return torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
 
 
-def amp_ctx(device):
+def amp_ctx(device, *, cache_enabled=True):
     dt = amp_dtype(device)
-    return torch.autocast(device_type="cuda", dtype=dt) if dt else contextlib.nullcontext()
+    return torch.autocast(device_type="cuda", dtype=dt, cache_enabled=cache_enabled) if dt else contextlib.nullcontext()
 
 
 def load_tokenizer(path):
@@ -193,26 +204,48 @@ def save_model(model, tok, path):
 
 # --------------------------------------------------------------------------- epub
 class _ChapterParser(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
+    def __init__(self, *, line_breaks=False):
+        super().__init__()
         self.title = ""
         self.paras = []
         self._tag = None
         self._buf = []
         self._in_body = False
+        self._line_breaks = line_breaks
+        self._ignored_tag = None
 
     def handle_starttag(self, tag, attrs):
         if tag == "body":
             self._in_body = True
+        if self._line_breaks and self._in_body:
+            if self._ignored_tag is not None:
+                return
+            if tag in ("script", "style", "nav") or (tag == "ul" and dict(attrs).get("id") == "contentdp"):
+                self._close()
+                self._ignored_tag = tag
+                return
+            if tag in ("br", "div", "section"):
+                self._close()
         if self._in_body and tag in ("h1", "h2", "h3", "p"):
             self._close()
             self._tag = tag
 
     def handle_endtag(self, tag):
+        if self._line_breaks:
+            if self._ignored_tag is not None:
+                if tag == self._ignored_tag:
+                    self._ignored_tag = None
+                return
+            if tag in ("body", "div", "section"):
+                self._close()
+            if tag == "body":
+                self._in_body = False
         if tag == self._tag:
             self._close()
 
     def handle_data(self, data):
+        if self._line_breaks and self._in_body and self._ignored_tag is None and self._tag is None and data.strip():
+            self._tag = "p"
         if self._tag:
             self._buf.append(data)
 
@@ -249,9 +282,14 @@ def read_epub(path):
             name = posixpath.normpath(posixpath.join(base, unquote(href)))
             if not name.lower().endswith((".html", ".xhtml", ".htm")):
                 continue
+            html = z.read(name).decode("utf-8", errors="replace")
             parser = _ChapterParser()
-            parser.feed(z.read(name).decode("utf-8", errors="replace"))
+            parser.feed(html)
             parser.close()
+            if sum(map(len, parser.paras)) < 300 and "<br" in html.lower():
+                parser = _ChapterParser(line_breaks=True)
+                parser.feed(html)
+                parser.close()
             paras, sections, section = [], [], ""
             for p in parser.paras:
                 if len(p) < 60 and CREDIT_RE.match(p):
@@ -267,12 +305,17 @@ def read_epub(path):
 
 
 # --------------------------------------------------------------------------- tokenizer
-def train_tokenizer(texts, vocab_size, out_dir):
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+def train_tokenizer(texts, vocab_size, out_dir, *, math_tokenization=False):
+    from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers
     from transformers import PreTrainedTokenizerFast
 
     tk = Tokenizer(models.BPE())
-    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    byte_level = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tk.pre_tokenizer = byte_level
+    if math_tokenization:
+        # BPE merges within each pre-token, so isolated digits cannot form tokens such as "12".
+        math_split = pre_tokenizers.Split(Regex(r"[0-9+\-−×÷*/()<>.=]"), behavior="isolated")
+        tk.pre_tokenizer = pre_tokenizers.Sequence([math_split, byte_level])
     tk.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(
         vocab_size=vocab_size,
@@ -287,8 +330,22 @@ def train_tokenizer(texts, vocab_size, out_dir):
                 yield line + "\n"
         for _ in range(50):
             yield "system\nuser\nassistant\n"
+        if math_tokenization:
+            # Give the multi-byte signs enough observations to learn their byte merges.
+            math_signs = "−×÷" * 512 + "\n"
+            for _ in range(128):
+                yield math_signs
 
     tk.train_from_iterator(corpus(), trainer)
+    if math_tokenization:
+        atoms = "0123456789+-−×÷*/()<>.=x"
+        ids = [tk.encode(char, add_special_tokens=False).ids for char in atoms]
+        if any(len(char_ids) != 1 or tk.decode(char_ids) != char for char, char_ids in zip(atoms, ids)):
+            raise ValueError("The vocabulary did not learn every math symbol as a single token")
+        expression = "12+3=15"
+        expected = [tk.encode(char, add_special_tokens=False).ids[0] for char in expression]
+        if tk.encode(expression, add_special_tokens=False).ids != expected:
+            raise ValueError("The tokenizer merged isolated digits or math operators")
     tok = PreTrainedTokenizerFast(
         tokenizer_object=tk,
         bos_token=EOT,
@@ -441,10 +498,52 @@ def read_jsonl(path):
 
 
 # --------------------------------------------------------------------------- training loop
+def make_memory_reporter(out_dir, device):
+    directory = out_dir.parent.parent / "memory"
+    if device.type != "cuda" or not directory.is_dir():
+        return None
+    phase = out_dir.name
+    pid = os.getpid()
+    started = time.strftime("%Y%m%d-%H%M%S")
+    report = directory / f"{phase}-cuda-{started}-{pid}.json"
+    staging = report.with_suffix(".tmp")
+
+    sampler = HERE / "tools" / "record_training_vram.ps1"
+    if os.name == "nt" and sampler.is_file():
+        try:
+            with (directory / f"{phase}-sampler-{started}-{pid}.log").open("wb") as log:
+                subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(sampler),
+                     "-WorkerId", str(pid), "-Phase", phase, "-Directory", str(directory)],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+        except OSError as error:
+            print(f"Could not start the Windows GPU memory sampler: {error}", flush=True)
+
+    def record(step, finished=False):
+        info = {
+            "phase": phase, "pid": pid, "step": step, "finished": finished,
+            "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_cuda_reserved_bytes": torch.cuda.max_memory_reserved(device),
+            "device_total_bytes": torch.cuda.get_device_properties(device).total_memory,
+        }
+        try:
+            staging.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+            staging.replace(report)
+        except OSError as error:
+            print(f"Could not write the CUDA memory report: {error}", flush=True)
+
+    return record
+
+
 def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, warmup, weight_decay,
                  accum, eval_every, patience, out_dir, resume, optim="adamw", save_last_every=1,
-                 log_every=10, grad_clip=1.0):
+                 log_every=10, grad_clip=1.0, amp_weight_cache=True, stop_file=None, lr_schedule_steps=None,
+                 validation_objective=None, stop_timestamp=None):
     out_dir = Path(out_dir)
+    record_memory = make_memory_reporter(out_dir, device)
+    decay_end = total_steps if lr_schedule_steps is None else lr_schedule_steps
     n_evals = 0
     dt = amp_dtype(device)
     scaler = torch.amp.GradScaler("cuda", enabled=(dt == torch.float16))
@@ -465,6 +564,10 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
             print(f"WARNING: checkpoint was trained with {st['optim']}, now {optim}; optimizer state reset")
         step, best, bad = st["step"], st["best"], st["bad"]
         print(f"resumed from step {step} (best val {best:.4f})")
+        if st.get("validation_objective") != validation_objective:
+            best, bad = float("inf"), 0
+            print("Validation objective changed; reset the best-loss comparison.")
+        del st
 
     vram = torch.cuda.get_device_properties(device).total_memory / 2**30 if device.type == "cuda" else 0.0
     warned_spill = False
@@ -472,7 +575,7 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
     def lr_at(s):
         if s < warmup:
             return lr * (s + 1) / warmup
-        prog = (s - warmup) / max(1, total_steps - warmup)
+        prog = (s - warmup) / max(1, decay_end - warmup)
         return lr * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, prog))))
 
     model.train()
@@ -485,7 +588,7 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
             x, y, mask = next_batch()
             x, y = x.to(device), y.to(device)
             mask = mask.to(device) if mask is not None else None
-            with amp_ctx(device):
+            with amp_ctx(device, cache_enabled=amp_weight_cache):
                 loss = model(x, attention_mask=mask, labels=y)[1] / accum
             scaler.scale(loss).backward()
             loss_sum += loss.item()
@@ -496,6 +599,8 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
         scaler.update()
         opt.zero_grad(set_to_none=True)
         step += 1
+        if record_memory is not None and (step == 1 or step % log_every == 0):
+            record_memory(step)
 
         if step % log_every == 0:
             dtm = time.time() - t0
@@ -513,7 +618,9 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
                   f"{tok_count / dtm:,.0f} tok/s{mem}", flush=True)
             t0, tok_count = time.time(), 0
 
-        if step % eval_every == 0 or step == total_steps:
+        stop_requested = ((stop_file is not None and stop_file.exists()) or
+                          (stop_timestamp is not None and time.time() >= stop_timestamp))
+        if stop_requested or step % eval_every == 0 or step == total_steps:
             model.eval()
             with torch.no_grad():
                 val = evaluate()
@@ -528,13 +635,19 @@ def run_training(model, tok, device, *, next_batch, evaluate, total_steps, lr, w
                 bad += 1
             n_evals += 1
             stop = bool(patience) and bad >= patience
-            if n_evals % save_last_every == 0 or step == total_steps or stop:
+            if n_evals % save_last_every == 0 or step == total_steps or stop or stop_requested:
                 save_model(model, tok, out_dir / "last")
-                torch.save({"opt": opt.state_dict(), "optim": optim, "step": step, "best": best, "bad": bad}, state_path)
+                torch.save({"opt": opt.state_dict(), "optim": optim, "step": step, "best": best, "bad": bad,
+                            "validation_objective": validation_objective}, state_path)
+            if stop_requested:
+                print(f"stop requested at step {step}; saved {state_path}", flush=True)
+                break
             if stop:
                 print(f"early stop: no val improvement in {patience} evals")
                 break
             t0, tok_count = time.time(), 0
+    if record_memory is not None:
+        record_memory(step, finished=True)
     print(f"done. best val_loss {best:.4f} -> {out_dir / 'best'}")
 
 
@@ -562,41 +675,102 @@ def cmd_info(a):
         print(f"this GPU: {props.name}, {props.total_memory / 2**30:.1f} GB, bitsandbytes: {'yes' if have_bnb() else 'no'}")
 
 
+def write_pretrain_token_split(texts, tok, train_path, val_stream):
+    segment = 1024
+    eot = tok.convert_tokens_to_ids(EOT)
+    pending = []
+    position = train_count = val_count = 0
+    with train_path.open("wb") as train_stream:
+        for text in texts:
+            pending.extend(tok(text, add_special_tokens=False, verbose=False)["input_ids"])
+            pending.append(eot)
+            usable = len(pending) // segment * segment
+            if not usable:
+                continue
+            rows = np.asarray(pending[:usable], dtype=np.uint16).reshape(-1, segment)
+            val_mask = (position + np.arange(len(rows))) % 20 == 19
+            rows[~val_mask].tofile(train_stream)
+            rows[val_mask].tofile(val_stream)
+            held_out = int(val_mask.sum()) * segment
+            val_count += held_out
+            train_count += usable - held_out
+            pending = pending[usable:]
+            position += len(rows)
+        if position % 20 == 19:
+            np.asarray(pending, dtype=np.uint16).tofile(val_stream)
+            val_count += len(pending)
+        else:
+            np.asarray(pending, dtype=np.uint16).tofile(train_stream)
+            train_count += len(pending)
+    return train_count, val_count
+
+
 def cmd_prepare(a):
     work = Path(a.work)
     data = work / "data"
     data.mkdir(parents=True, exist_ok=True)
     epub = Path(a.epub)
     if epub.is_dir():
-        found = sorted(epub.glob("*.epub"))
-        if not found:
-            sys.exit(f"no .epub in {epub}")
-        epub = found[0]
-    print(f"reading {epub.name}")
-    chapters = read_epub(epub)
+        files = epub.rglob("*") if a.recursive else epub.iterdir()
+        books = sorted(p for p in files if p.is_file() and p.suffix.lower() == ".epub")
+    else:
+        books = [epub]
+    if not books:
+        sys.exit(f"no .epub in {epub}")
 
-    # pretraining corpus, one JSON object per chapter; train.bin / val.bin are tokenised from this file
+    original_path = (a.original_novel or ORIGINAL_NOVEL).resolve()
+    separate_original = len(books) > 1 and any(p.resolve() == original_path for p in books)
+    if a.original_novel and not separate_original:
+        sys.exit("--original-novel must be part of the EPUB collection alongside other books")
+    original_span = None
+    if separate_original:
+        original_size = original_path.stat().st_size
+        with original_path.open("rb") as handle:
+            original_digest = hashlib.file_digest(handle, "sha256").digest()
+
+    chapters = []
+    for book in books:
+        is_original = separate_original and book.resolve() == original_path
+        if separate_original and not is_original and book.stat().st_size == original_size:
+            with book.open("rb") as handle:
+                if hashlib.file_digest(handle, "sha256").digest() == original_digest:
+                    print(f"skipping duplicate of the original novel: {book}")
+                    continue
+        book_chapters = read_epub(book)
+        print(f"reading {book.name}: {len(book_chapters)} chapters")
+        if is_original:
+            original_span = range(len(chapters), len(chapters) + len(book_chapters))
+        chapters.extend(book_chapters)
+    if not chapters:
+        sys.exit(f"no readable chapters in {epub}")
+    if separate_original and (not original_span or len(original_span) == len(chapters)):
+        sys.exit("separate original-novel sampling requires readable text in the original and other books")
+
+    texts = [c["title"] + "\n" + "\n".join(c["paras"]) for c in chapters]
     write_jsonl(data / "pretrain.jsonl",
-                [{"title": c["title"], "text": c["title"] + "\n" + "\n".join(c["paras"])} for c in chapters])
-    docs = read_jsonl(data / "pretrain.jsonl")
-    n_chars = sum(len(d["text"]) for d in docs)
-    print(f"pretrain.jsonl: {len(docs)} documents, {n_chars:,} chars")
+                ({"title": c["title"], "text": text} for c, text in zip(chapters, texts)))
+    n_chars = sum(map(len, texts))
+    print(f"pretrain.jsonl: {len(texts)} documents, {n_chars:,} chars")
 
-    tok = train_tokenizer([d["text"] for d in docs], a.vocab_size, data / "tokenizer")
+    tok = train_tokenizer(texts, a.vocab_size, data / "tokenizer", math_tokenization=a.math_tokenization)
     assert len(tok) <= 65535, "train.bin stores uint16 token ids; use --vocab-size <= 65535"
-    eot = tok.convert_tokens_to_ids(EOT)
-    ids = []
-    for d in docs:
-        ids += tok(d["text"], add_special_tokens=False)["input_ids"] + [eot]
-    arr = np.array(ids, dtype=np.uint16)
-    seg = 1024
-    train_parts, val_parts = [], []
-    for k, s in enumerate(range(0, len(arr), seg)):
-        (val_parts if k % 20 == 19 else train_parts).append(arr[s:s + seg])
-    train, val = np.concatenate(train_parts), np.concatenate(val_parts)
-    train.tofile(data / "train.bin")
-    val.tofile(data / "val.bin")
-    print(f"vocab {len(tok)}, tokens: train {len(train):,} val {len(val):,} ({len(arr) / n_chars:.2f} tok/char)")
+    original_tokens = data / ORIGINAL_NOVEL_TOKENS
+    with (data / "val.bin").open("wb") as val_stream:
+        main_texts = texts if original_span is None else (
+            text for i, text in enumerate(texts) if i not in original_span
+        )
+        train_count, val_count = write_pretrain_token_split(main_texts, tok, data / "train.bin", val_stream)
+        if original_span is not None:
+            original_count, original_val = write_pretrain_token_split(
+                (texts[i] for i in original_span), tok, original_tokens, val_stream
+            )
+            print(f"{original_tokens.name}: {original_count:,} train tokens from {original_path}")
+            train_count += original_count
+            val_count += original_val
+        else:
+            original_tokens.unlink(missing_ok=True)
+    print(f"vocab {len(tok)}, tokens: train {train_count:,} val {val_count:,} "
+          f"({(train_count + val_count) / n_chars:.2f} tok/char)")
 
     rng = random.Random(a.seed)
     identity = [chat_row(q, r) for q, r in IDENTITY]
@@ -631,6 +805,29 @@ def cmd_prepare(a):
     print("chat template check OK")
 
 
+def sample_pretrain_blocks(train, original, probability, rng, batch, block, additional_streams=(), answer_masks=None):
+    if original is None and not additional_streams and answer_masks is None:
+        starts = rng.integers(0, len(train) - block - 1, size=batch)
+        return np.stack([train[i:i + block] for i in starts]).astype(np.int64)
+
+    output = np.empty((batch, block), dtype=np.int64)
+    labels = np.empty_like(output) if answer_masks is not None else None
+    corpora = [original, *(corpus for corpus, _ in additional_streams), train]
+    thresholds = np.cumsum([probability, *(weight for _, weight in additional_streams)])
+    choices = np.searchsorted(thresholds, rng.random(batch), side="right")
+    for row, choice in enumerate(choices):
+        corpus = corpora[choice]
+        mask = answer_masks.get(choice) if answer_masks is not None else None
+        if mask is None:
+            start = rng.integers(0, len(corpus) - block + 1)
+        else:
+            start = rng.integers(0, len(corpus) // block) * block
+        output[row] = corpus[start:start + block]
+        if labels is not None:
+            labels[row] = output[row] if mask is None else np.where(mask[start:start + block], output[row], -100)
+    return (output, labels) if labels is not None else output
+
+
 def cmd_pretrain(a):
     work = Path(a.work)
     data = work / "data"
@@ -642,9 +839,68 @@ def cmd_pretrain(a):
     batch = a.batch_size or p["batch"]
     accum = a.accum or p["accum"]
     lr = a.lr or p["lr"]
+    stop_timestamp = None
+    if a.stop_at is not None:
+        deadline = datetime.fromisoformat(a.stop_at)
+        if deadline.utcoffset() is None:
+            sys.exit("--stop-at requires an ISO-8601 time with an explicit UTC offset")
+        stop_timestamp = deadline.timestamp()
+    original_path = data / ORIGINAL_NOVEL_TOKENS
+    probability = a.original_novel_probability
+    if probability is None:
+        probability = ORIGINAL_NOVEL_PROBABILITY if original_path.is_file() else 0.0
+    if not 0.0 <= probability <= 1.0:
+        sys.exit("--original-novel-probability must be between 0 and 1")
+    additional_probabilities = {
+        "train_math_basic.bin": a.basic_math_probability,
+        "train_math_compound.bin": a.compound_math_probability,
+    }
+    if any(not 0.0 <= weight <= 1.0 for weight in additional_probabilities.values()):
+        sys.exit("Math pretraining probabilities must be between 0 and 1")
+    if probability + sum(additional_probabilities.values()) > 1.0:
+        sys.exit("Original novel and math probabilities must sum to at most 1")
+    answer_masks = {} if a.math_answer_only else None
+    math_dir = data / "math-answer-only" if a.math_answer_only else data
+    if a.math_answer_only and (block != 1024 or not (math_dir / "READY").is_file()):
+        sys.exit("--math-answer-only requires prepared 1024-token math blocks")
+
+    def open_loss_mask(path, tokens):
+        if not path.is_file() or path.stat().st_size != len(tokens) or len(tokens) % block:
+            sys.exit(f"loss mask {path} does not match its token blocks")
+        return np.memmap(path, dtype=np.uint8, mode="r")
+
+    def open_stream(path):
+        if not path.is_file():
+            sys.exit(f"missing {path}; prepare the pretraining stream first")
+        if path.stat().st_size < block * np.dtype(np.uint16).itemsize:
+            sys.exit(f"{path} is shorter than the selected block size")
+        return np.memmap(path, dtype=np.uint16, mode="r")
+
+    original = None
+    if probability:
+        original = open_stream(original_path)
+        print(f"Original novel probability per block: {probability:.1%} ({len(original):,} original tokens)")
+    additional_streams = []
+    for name, weight in additional_probabilities.items():
+        if weight:
+            stream = open_stream(math_dir / name)
+            if answer_masks is not None:
+                answer_masks[len(additional_streams) + 1] = open_loss_mask(
+                    math_dir / Path(name).with_suffix(".mask"), stream
+                )
+            print(f"{name} probability per block: {weight:.1%} ({len(stream):,} tokens)")
+            additional_streams.append((stream, weight))
+    if answer_masks is not None:
+        print("Math loss is restricted to tokens after the equals sign in complete equations.")
 
     if a.resume and (out / "last" / "config.json").exists():
         model = load_model(out / "last", device, attn=a.attn)
+    elif a.init:
+        init = Path(a.init)
+        if (init / "tokenizer.json").read_bytes() != (data / "tokenizer" / "tokenizer.json").read_bytes():
+            sys.exit("The checkpoint tokenizer does not match the tokenizer used to encode the pretraining data.")
+        model = load_model(init, device, attn=a.attn)
+        print(f"continuing pretraining from {init}")
     else:
         torch.manual_seed(a.seed)
         # max_position_embeddings = the context actually trained, so sft/chat/generate never go beyond it
@@ -663,33 +919,83 @@ def cmd_pretrain(a):
     if a.grad_ckpt:
         enable_ckpt(model)
 
-    train = np.fromfile(data / "train.bin", dtype=np.uint16)
-    val = np.fromfile(data / "val.bin", dtype=np.uint16)
+    train = np.memmap(data / "train.bin", dtype=np.uint16, mode="r")
+    val = np.memmap(math_dir / "val.bin", dtype=np.uint16, mode="r")
+    val_mask = open_loss_mask(math_dir / "val.mask", val) if a.math_answer_only else None
+    assert len(train) > block + 1, "main training set shorter than one block; lower --block-size"
     assert len(val) > block + 1, "val set shorter than one block; lower --block-size"
     rng = np.random.default_rng(a.seed)
 
     def next_batch():
-        ix = rng.integers(0, len(train) - block - 1, size=batch)
-        x = torch.from_numpy(np.stack([train[i:i + block] for i in ix]).astype(np.int64))
-        return x, x.clone(), None
+        drawn = sample_pretrain_blocks(train, original, probability, rng, batch, block, additional_streams, answer_masks)
+        if answer_masks is None:
+            x = torch.from_numpy(drawn)
+            return x, x.clone(), None
+        x, y = drawn
+        return torch.from_numpy(x), torch.from_numpy(y), None
 
     def evaluate():
-        starts = list(range(0, len(val) - block, block))[:64]
+        starts = range(0, len(val) - block, block)
+        starts = starts[:64] if val_mask is None else range(0, len(val), block)[:64]
         tot, cnt = 0.0, 0
         for s in range(0, len(starts), batch):
-            x = torch.from_numpy(np.stack([val[i:i + block] for i in starts[s:s + batch]]).astype(np.int64)).to(device)
-            with amp_ctx(device):
-                loss = model(x, labels=x)[1]
-            tot += loss.item() * x.numel()
-            cnt += x.numel()
+            indices = starts[s:s + batch]
+            x = torch.from_numpy(np.stack([val[i:i + block] for i in indices]).astype(np.int64)).to(device)
+            if val_mask is None:
+                y, count = x, x.numel()
+            else:
+                targets = torch.from_numpy(np.stack([val_mask[i:i + block] for i in indices]).astype(bool)).to(device)
+                y = x.masked_fill(~targets, -100)
+                count = int(targets[:, 1:].sum())
+            with amp_ctx(device, cache_enabled=a.amp_weight_cache):
+                loss = model(x, labels=y)[1]
+            tot += loss.item() * count
+            cnt += count
         return tot / cnt
 
     steps = a.steps or max(1, int(a.epochs * len(train) / (batch * accum * block)))
-    print(f"{len(train):,} train tokens, {steps} steps (~{steps * batch * accum * block / len(train):.1f} epochs)")
+    if a.lr_schedule_steps is not None and a.lr_schedule_steps < steps:
+        sys.exit("--lr-schedule-steps cannot be smaller than the pretraining target")
+    if additional_streams:
+        print(f"{len(train):,} main stream tokens, {steps} steps "
+              f"({steps * batch * accum * block:,} tokens drawn across all streams)")
+    else:
+        print(f"{len(train):,} train tokens, {steps} steps (~{steps * batch * accum * block / len(train):.1f} epochs)")
     run_training(model, tok, device, next_batch=next_batch, evaluate=evaluate, total_steps=steps, lr=lr,
                  warmup=min(a.warmup, steps // 5 + 1), weight_decay=a.weight_decay, accum=accum,
                  eval_every=a.eval_every, patience=a.patience, out_dir=out, resume=a.resume, optim=optim,
-                 save_last_every=a.save_last_every)
+                 save_last_every=a.save_last_every, amp_weight_cache=a.amp_weight_cache, stop_file=a.stop_file,
+                 lr_schedule_steps=a.lr_schedule_steps,
+                 validation_objective="math-answer-only-v1" if a.math_answer_only else None,
+                 stop_timestamp=stop_timestamp)
+
+
+def read_sft_groups(path):
+    sampling_path = path.with_name("sft_sampling.json")
+    if not sampling_path.is_file():
+        return [(path.name, 1.0, read_jsonl(path))]
+
+    settings = json.loads(sampling_path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != settings["train_sha256"]:
+        raise ValueError(f"{sampling_path.name} belongs to a different version of {path.name}")
+    rows = [json.loads(line) for line in raw.split(b"\n") if line.strip()]
+    groups = settings["groups"]
+    names = [group["name"] for group in groups]
+    counts = [group["rows"] for group in groups]
+    weights = [group["probability"] for group in groups]
+    if len(set(names)) != len(names) or any(type(count) is not int or count <= 0 for count in counts):
+        raise ValueError("SFT sampling requires distinct names and positive row counts")
+    if sum(counts) != len(rows):
+        raise ValueError(f"SFT sampling row counts do not match {path.name}")
+    if any(not 0.0 < weight <= 1.0 for weight in weights) or not math.isclose(sum(weights), 1.0):
+        raise ValueError("SFT sampling probabilities must be positive and add to 1")
+    start = 0
+    result = []
+    for name, count, weight in zip(names, counts, weights):
+        result.append((name, weight, rows[start:start + count]))
+        start += count
+    return result
 
 
 def cmd_sft(a):
@@ -706,13 +1012,22 @@ def cmd_sft(a):
     max_len = min(a.max_len, model.config.max_position_embeddings)
     pad = tok.pad_token_id
 
-    def load(path):
-        ex = [encode_chat(tok, r["messages"]) for r in read_jsonl(path)]
+    def load(name, rows):
+        ex = [encode_chat(tok, r["messages"]) for r in rows]
         kept = [e for e in ex if len(e[0]) <= max_len and any(l != -100 for l in e[1])]
-        print(f"{Path(path).name}: {len(kept)}/{len(ex)} examples kept (max_len {max_len})")
+        print(f"{name}: {len(kept)}/{len(ex)} examples kept (max_len {max_len})")
         return kept
-
-    train, val = load(data / "sft_train.jsonl"), load(data / "sft_val.jsonl")
+    groups, weights = [], []
+    for name, weight, rows in read_sft_groups(data / "sft_train.jsonl"):
+        if not (examples := load(name, rows)):
+            sys.exit(f"SFT group {name} has no usable examples.")
+        if weight != 1.0:
+            print(f"{name} sampling probability: {weight:.2%}")
+        groups.append(examples)
+        weights.append(weight)
+    val_path = data / "sft_val.jsonl"
+    val = load(val_path.name, read_jsonl(val_path))
+    train_count = sum(map(len, groups))
     rng = random.Random(a.seed)
 
     def collate(items):
@@ -726,15 +1041,19 @@ def cmd_sft(a):
             att[k, :len(i)] = 1
         return x, y, att
 
-    queue = []
+    queues = [deque() for _ in groups]
 
     def next_batch():
-        nonlocal queue
-        if len(queue) < a.batch_size:
-            order = train[:]
-            rng.shuffle(order)
-            queue += order
-        items, queue = queue[:a.batch_size], queue[a.batch_size:]
+        choices = (rng.choices(range(len(groups)), weights=weights, k=a.batch_size)
+                   if len(groups) > 1 else [0] * a.batch_size)
+        items = []
+        for source in choices:
+            queue = queues[source]
+            if not queue:
+                order = groups[source][:]
+                rng.shuffle(order)
+                queue.extend(order)
+            items.append(queue.popleft())
         return collate(items)
 
     def evaluate():
@@ -742,21 +1061,22 @@ def cmd_sft(a):
         for s in range(0, len(val), a.batch_size):
             x, y, att = collate(val[s:s + a.batch_size])
             x, y, att = x.to(device), y.to(device), att.to(device)
-            with amp_ctx(device):
+            with amp_ctx(device, cache_enabled=a.amp_weight_cache):
                 loss = model(x, attention_mask=att, labels=y)[1]
             n = int((y[:, 1:] != -100).sum())
             tot += loss.item() * n
             cnt += n
         return tot / max(1, cnt)
 
-    per_epoch = max(1, len(train) // (a.batch_size * a.accum))
+    per_epoch = max(1, train_count // (a.batch_size * a.accum))
     steps = a.steps or per_epoch * a.epochs
     optim = resolve_optim(a.optim, model.config, a.batch_size, max_len, device)
-    print(f"{len(train)} sft examples, {per_epoch} steps/epoch, {steps} steps, optimizer {optim}")
+    print(f"{train_count} sft examples, {per_epoch} steps/epoch, {steps} steps, optimizer {optim}")
     run_training(model, tok, device, next_batch=next_batch, evaluate=evaluate, total_steps=steps, lr=a.lr,
                  warmup=min(20, steps // 5 + 1), weight_decay=a.weight_decay, accum=a.accum,
                  eval_every=a.eval_every or per_epoch, patience=a.patience, out_dir=out, resume=a.resume,
-                 optim=optim, save_last_every=2, log_every=max(1, min(10, per_epoch)))
+                 optim=optim, save_last_every=2, log_every=max(1, min(10, per_epoch)),
+                 amp_weight_cache=a.amp_weight_cache, stop_file=a.stop_file)
 
 
 def resolve_model(a, prefer):
@@ -879,6 +1199,8 @@ def main():
                     help="attention implementation (same math): sdpa = fused PyTorch kernel, "
                          "manual = the step-by-step version in model.py (slower, more memory)")
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--no-amp-weight-cache", dest="amp_weight_cache", action="store_false",
+                    help="disable the autocast cache for converted weights during training")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("info", help="parameter count and estimated training memory per preset")
@@ -887,8 +1209,13 @@ def main():
     s.add_argument("--vocab-size", type=int, default=8192)
     s.set_defaults(fn=cmd_info)
 
-    s = sub.add_parser("prepare", help="parse epub, train tokenizer, build pretrain/sft data")
-    s.add_argument("--epub", default=str(HERE / "novel"), help="epub file or a folder containing one")
+    s = sub.add_parser("prepare", help="parse EPUBs, train tokenizer, build pretrain/sft data")
+    s.add_argument("--epub", default=str(HERE / "novel"), help="an EPUB file or a folder of EPUB files")
+    s.add_argument("--recursive", action="store_true", help="include EPUBs in subdirectories")
+    s.add_argument("--original-novel", type=Path,
+                   help="keep this EPUB in a separate pretraining stream (default: novel/novel.epub in a mixed corpus)")
+    s.add_argument("--math-tokenization", action="store_true",
+                   help="keep each ASCII digit and common math symbol in its own token")
     s.add_argument("--vocab-size", type=int, default=8192)
     s.add_argument("--sft-samples", type=int, default=3000)
     s.add_argument("--identity-repeat", type=int, default=10, help="repeat the built-in self-introduction pairs N times")
@@ -903,16 +1230,30 @@ def main():
     s.add_argument("--epochs", type=float, default=20)
     s.add_argument("--steps", type=int, default=0)
     s.add_argument("--block-size", type=int, default=1024, help="context length; also the model's max context")
+    s.add_argument("--original-novel-probability", type=float,
+                   help="probability of choosing the original novel for each block (default: 0.10 with a separate stream)")
+    s.add_argument("--basic-math-probability", type=float, default=0.0,
+                   help="probability of sampling train_math_basic.bin (default: 0)")
+    s.add_argument("--compound-math-probability", type=float, default=0.0,
+                   help="probability of sampling train_math_compound.bin (default: 0)")
+    s.add_argument("--math-answer-only", action="store_true",
+                   help="use prepared equation blocks and mask all positions outside the right-hand answer")
     s.add_argument("--batch-size", type=int, default=0)
     s.add_argument("--accum", type=int, default=0)
     s.add_argument("--lr", type=float, default=0)
+    s.add_argument("--lr-schedule-steps", type=int,
+                   help="absolute end step for LR decay across several pretraining segments (defaults to --steps)")
     s.add_argument("--warmup", type=int, default=50)
     s.add_argument("--weight-decay", type=float, default=0.1)
     s.add_argument("--eval-every", type=int, default=25)
     s.add_argument("--save-last-every", type=int, default=4, help="write ckpt/last (+optimizer) every N evals; best is written whenever it improves")
     s.add_argument("--patience", type=int, default=6, help="stop after N evals without val improvement (0 = off)")
     s.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false")
-    s.add_argument("--resume", action="store_true")
+    origin = s.add_mutually_exclusive_group()
+    origin.add_argument("--resume", action="store_true")
+    origin.add_argument("--init", type=Path, help="continue pretraining from weights with the same tokenizer")
+    s.add_argument("--stop-file", type=Path, help="when this file exists, save a checkpoint and end cleanly")
+    s.add_argument("--stop-at", help="save and end after this ISO-8601 deadline, including its UTC offset")
     s.set_defaults(fn=cmd_pretrain)
 
     s = sub.add_parser("sft", help="chat fine-tuning; loss only on assistant replies")
@@ -929,6 +1270,7 @@ def main():
     s.add_argument("--patience", type=int, default=2)
     s.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false")
     s.add_argument("--resume", action="store_true")
+    s.add_argument("--stop-file", type=Path, help="when this file exists, save a checkpoint and end cleanly")
     s.set_defaults(fn=cmd_sft)
 
     for name, fn, help_ in (("generate", cmd_generate, "raw text continuation (no chat template)"),

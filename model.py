@@ -248,6 +248,7 @@ class LlamaModel(nn.Module):
         self.layers = nn.ModuleList(DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers))
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.gradient_checkpointing = False
+        self.uncheckpointed_prefix_layers = 0
 
     def forward(self, input_ids, attention_mask=None, cache=None):
         B, T = input_ids.shape
@@ -263,8 +264,9 @@ class LlamaModel(nn.Module):
             mask = causal_mask(T, past, x.device)[None, None]                 # [1, 1, T, S]
             if attention_mask is not None:                                    # attention_mask: [B, S]，0 = padding
                 mask = mask & attention_mask[:, None, None, :].bool()         # [B, 1, T, S]
-        for layer in self.layers:
-            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+        recompute = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        for index, layer in enumerate(self.layers):
+            if recompute and index >= self.uncheckpointed_prefix_layers:
                 # 只保存每层的输入，反向传播时重算层内的中间结果：用约 1/3 的额外计算换大量显存
                 x = checkpoint(layer, x, cos, sin, mask, cache, use_reentrant=False)
             else:
